@@ -13,20 +13,24 @@
 #include <linux/of.h>		/* DEBUG hardcode: of_find_node_by_path / of_fwnode_handle */
 #include <linux/module.h>
 #include <linux/property.h>
-#include <linux/sizes.h>
 #include <linux/spi/spi.h>
 
 #include <video/mipi_display.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_dma.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_mipi_dbi.h>
 #include <drm/drm_modeset_helper.h>
+#include <drm/drm_print.h>
+#include <drm/drm_rect.h>
 
 #define ILI9486_ITFCTR1         0xb0
 #define ILI9486_PWCTRL1         0xc2
@@ -38,6 +42,27 @@
 #define ILI9486_MADCTL_MV       BIT(5)
 #define ILI9486_MADCTL_MX       BIT(6)
 #define ILI9486_MADCTL_MY       BIT(7)
+
+/* One whole frame of RGB888, the format the core converts updates into. */
+#define ILI9486_TX_BUF_SIZE	(480 * 320 * 3)
+/*
+ * Pixel data is sent in slices of at most this many bytes (whole pixels):
+ * one DMA transfer each on the Atmel controller (SPI_MAX_DMA_XFER = 65535),
+ * and the SPI core's dummy RX buffer (SPI_CONTROLLER_MUST_RX), which it grows
+ * to the largest transfer seen, stays an order-4 allocation instead of one
+ * the size of a frame.
+ */
+#define ILI9486_WRITE_SLICE	(21504 * 3)
+
+static bool sw_invert;
+module_param(sw_invert, bool, 0444);
+MODULE_PARM_DESC(sw_invert,
+		 "Invert pixel data in software instead of the panel's INVON (default: false)");
+
+static const uint32_t ili9486_formats[] = {
+	DRM_FORMAT_RGB888,	/* formats[0]: what is sent to the panel */
+	DRM_FORMAT_XRGB8888,
+};
 
 /*
  * The PiScreen/waveshare rpi-lcd-35 has a SPI to 16-bit parallel bus converter
@@ -61,40 +86,47 @@ static int waveshare_command(struct mipi_dbi *mipi, u8 *cmd, u8 *par,
 
 	if (*cmd == MIPI_DCS_WRITE_MEMORY_START) {
 		/*
-		 * RGB565 -> 18-bit (3 bytes/pixel, inverted) conversion for
-		 * the panel's parallel bus converter. Convert and transfer in
-		 * fixed-size chunks through mipi->tx_buf9 (unused by this
-		 * bus type otherwise) instead of kmalloc'ing a buffer sized
-		 * for the whole transfer: a full-frame update needs up to
-		 * ~450KB, and repeating a contiguous allocation that size on
-		 * every redraw eventually fails once physical memory
-		 * fragments (order-4..7 kmalloc failures under load).
+		 * Pixel data is already RGB888 (B,G,R in memory): the core
+		 * converted the update once, into dbidev->tx_buf, because
+		 * formats[0] is RGB888. The panel takes it as-is in its 18-bit
+		 * mode (COLMOD 0x66 uses the top 6 bits of each byte), with
+		 * MADCTL_BGR cleared to match the byte order and INVON doing the
+		 * inversion, so it goes out with no per-pixel CPU work, in
+		 * ILI9486_WRITE_SLICE pieces.
+		 *
+		 * This replaces converting RGB565 to inverted 18-bit in 16 KB
+		 * chunks here: two conversion passes, and a CPU gap between
+		 * every chunk. The frame buffer is allocated once at probe
+		 * (ILI9486_TX_BUF_SIZE), so nothing is allocated per update.
 		 */
-		size_t max_chunk_px = mipi->tx_buf9_len / 3;
-		u8 *buf = mipi->tx_buf9;
-
 		gpiod_set_value_cansleep(mipi->dc, 1);
 
-		while (num >= 2) {
-			size_t chunk_px = min(num / 2, max_chunk_px);
+		if (sw_invert) {
+			struct mipi_dbi_dev *dbidev =
+				container_of(mipi, struct mipi_dbi_dev, dbi);
+			u8 *dst = (u8 *)dbidev->tx_buf;	/* declared u16 *, holds bytes */
 			size_t i;
 
-			for (i = 0; i < chunk_px; i++) {
-				u16 color = (par[2 * i] << 8) | par[2 * i + 1];
-
-				buf[3 * i]     = ~((color & 0xF800) >> 8);
-				buf[3 * i + 1] = ~((color & 0x07E0) >> 3);
-				buf[3 * i + 2] = ~((color & 0x1F) << 3);
+			/* par is normally tx_buf already; never write a client buffer */
+			if (WARN_ON_ONCE(num > ILI9486_TX_BUF_SIZE)) {
+				ret = -EINVAL;
+				goto out_unlock;
 			}
+			for (i = 0; i < num; i++)
+				dst[i] = ~par[i];
+			par = dst;
+		}
 
-			speed_hz = mipi_dbi_spi_cmd_max_speed(spi, chunk_px * 3);
-			ret = mipi_dbi_spi_transfer(spi, speed_hz, 8, buf,
-						    chunk_px * 3);
+		while (num) {
+			size_t chunk = min_t(size_t, num, ILI9486_WRITE_SLICE);
+
+			speed_hz = mipi_dbi_spi_cmd_max_speed(spi, chunk);
+			ret = mipi_dbi_spi_transfer(spi, speed_hz, 8, par, chunk);
 			if (ret)
 				goto out_unlock;
 
-			par += chunk_px * 2;
-			num -= chunk_px * 2;
+			par += chunk;
+			num -= chunk;
 		}
 	} else {
 		/*
@@ -173,15 +205,104 @@ static void waveshare_enable(struct drm_simple_display_pipe *pipe,
 			ILI9486_MADCTL_MX;
 		break;
 	}
-	addr_mode |= ILI9486_MADCTL_BGR;
+	/*
+	 * No ILI9486_MADCTL_BGR: the RGB888 data arrives B,G,R in memory (it
+	 * used to be sent R,G,B with BGR set). The inversion the panel needs is
+	 * done by INVON, unless sw_invert does it in waveshare_command(). Both
+	 * are set here, after out_enable, so they also apply when the panel
+	 * was already on and the init sequence above was skipped.
+	 */
+	mipi_dbi_command(dbi, sw_invert ? MIPI_DCS_EXIT_INVERT_MODE :
+					  MIPI_DCS_ENTER_INVERT_MODE);
 	mipi_dbi_command(dbi, MIPI_DCS_SET_ADDRESS_MODE, addr_mode);
 	mipi_dbi_enable_flush(dbidev, crtc_state, plane_state);
  out_exit:
 	drm_dev_exit(idx);
 }
 
+/*
+ * Same as the core's mipi_dbi_fb_dirty() for this panel (dc line, 8-bit bus,
+ * so the update always goes through tx_buf), on an x-aligned rectangle.
+ */
+static void ili9486_fb_dirty(struct iosys_map *src, struct drm_framebuffer *fb,
+			     struct drm_rect *rect,
+			     struct drm_format_conv_state *fmtcnv_state)
+{
+	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
+	struct mipi_dbi *dbi = &dbidev->dbi;
+	unsigned int xs = rect->x1 + dbidev->left_offset;
+	unsigned int xe = rect->x2 - 1 + dbidev->left_offset;
+	unsigned int ys = rect->y1 + dbidev->top_offset;
+	unsigned int ye = rect->y2 - 1 + dbidev->top_offset;
+	int ret;
+
+	ret = mipi_dbi_buf_copy(dbidev->tx_buf, src, fb, rect, dbi->swap_bytes,
+				fmtcnv_state);
+	if (ret)
+		goto err_msg;
+
+	mipi_dbi_command(dbi, MIPI_DCS_SET_COLUMN_ADDRESS, (xs >> 8) & 0xff,
+			 xs & 0xff, (xe >> 8) & 0xff, xe & 0xff);
+	mipi_dbi_command(dbi, MIPI_DCS_SET_PAGE_ADDRESS, (ys >> 8) & 0xff,
+			 ys & 0xff, (ye >> 8) & 0xff, ye & 0xff);
+
+	/* RGB888 whether the framebuffer was RGB888 or XRGB8888 */
+	ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START,
+				   (u8 *)dbidev->tx_buf,
+				   drm_rect_width(rect) * drm_rect_height(rect) * 3);
+err_msg:
+	if (ret)
+		drm_err_once(fb->dev, "Failed to update display %d\n", ret);
+}
+
+/*
+ * mipi_dbi_pipe_update(), except that the damage rectangle is widened to a
+ * multiple of 4 pixels horizontally (the panel is 480 wide, so it stays
+ * inside). The core packs the converted RGB888 lines with a pitch of
+ * width * 3 bytes and writes them 32 bits at a time; with an odd pitch every
+ * other line is misaligned, and on this ARMv5 CPU each such store traps into
+ * the kernel's alignment fixup -- measured at ~29 ms to convert a 318x238
+ * camera preview instead of ~3 ms. Widening costs at most 6 pixels a line.
+ */
+static void ili9486_pipe_update(struct drm_simple_display_pipe *pipe,
+				struct drm_plane_state *old_state)
+{
+	struct drm_plane_state *state = pipe->plane.state;
+	struct drm_shadow_plane_state *shadow_plane_state =
+		to_drm_shadow_plane_state(state);
+	struct drm_framebuffer *fb = state->fb;
+	struct drm_rect rect;
+	int idx;
+
+	if (!pipe->crtc.state->active)
+		return;
+
+	if (WARN_ON(!fb))
+		return;
+
+	if (!drm_dev_enter(fb->dev, &idx))
+		return;
+
+	if (drm_atomic_helper_damage_merged(old_state, state, &rect)) {
+		rect.x1 = round_down(rect.x1, 4);
+		rect.x2 = min_t(int, round_up(rect.x2, 4), fb->width);
+		ili9486_fb_dirty(&shadow_plane_state->data[0], fb, &rect,
+				 &shadow_plane_state->fmtcnv_state);
+	}
+
+	drm_dev_exit(idx);
+}
+
 static const struct drm_simple_display_pipe_funcs waveshare_pipe_funcs = {
-	DRM_MIPI_DBI_SIMPLE_DISPLAY_PIPE_FUNCS(waveshare_enable),
+	.mode_valid = mipi_dbi_pipe_mode_valid,
+	.enable = waveshare_enable,
+	.disable = mipi_dbi_pipe_disable,
+	.update = ili9486_pipe_update,
+	.begin_fb_access = mipi_dbi_pipe_begin_fb_access,
+	.end_fb_access = mipi_dbi_pipe_end_fb_access,
+	.reset_plane = mipi_dbi_pipe_reset_plane,
+	.duplicate_plane_state = mipi_dbi_pipe_duplicate_plane_state,
+	.destroy_plane_state = mipi_dbi_pipe_destroy_plane_state,
 };
 
 static const struct drm_display_mode waveshare_mode = {
@@ -325,26 +446,23 @@ static int ili9486_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
-	/*
-	 * dbi->tx_buf9 is unused for Type C Option 3 (dc gpio present), so
-	 * mipi_dbi_spi_init() left it NULL. Repurpose it as a fixed-size,
-	 * DMA-safe scratch buffer for waveshare_command()'s RGB565 -> 18-bit
-	 * conversion, allocated once here rather than kmalloc'd per screen
-	 * update. SZ_16K matches what the core uses for its own conversion
-	 * buffer and is a low enough order to allocate reliably at probe.
-	 */
-	dbi->tx_buf9_len = SZ_16K;
-	dbi->tx_buf9 = devm_kmalloc(dev, dbi->tx_buf9_len, GFP_KERNEL);
-	if (!dbi->tx_buf9)
-		return -ENOMEM;
-
 	dbi->command = waveshare_command;
 	// dbi->read_commands = NULL;
 
-	ret = mipi_dbi_dev_init(dbidev, &waveshare_pipe_funcs,
-				&waveshare_mode, rotation);
+	/*
+	 * RGB888 first: the core converts each update once, XRGB8888 -> RGB888,
+	 * into a frame-sized tx_buf allocated here at probe (the same
+	 * allocation order as the RGB565 buffer mipi_dbi_dev_init() used).
+	 * RGB565 can't be offered: the core would pass it through unconverted.
+	 */
+	ret = mipi_dbi_dev_init_with_formats(dbidev, &waveshare_pipe_funcs,
+					     ili9486_formats,
+					     ARRAY_SIZE(ili9486_formats),
+					     &waveshare_mode, rotation,
+					     ILI9486_TX_BUF_SIZE);
 	if (ret)
 		return ret;
+	drm->mode_config.preferred_depth = 24;
 
 	drm_mode_config_reset(drm);
 
@@ -354,7 +472,8 @@ static int ili9486_probe(struct spi_device *spi)
 
 	spi_set_drvdata(spi, drm);
 
-	drm_client_setup(drm, NULL);
+	/* fbdev (/dev/fb0) at 32 bpp: RGB565 is no longer a supported format */
+	drm_client_setup_with_fourcc(drm, DRM_FORMAT_XRGB8888);
 
 	return 0;
 }
