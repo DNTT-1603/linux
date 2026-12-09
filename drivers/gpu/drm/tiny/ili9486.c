@@ -6,6 +6,7 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gpio/driver.h>	/* DEBUG hardcode: gpio_device_find_by_fwnode / gpiochip_request_own_desc */
@@ -53,6 +54,33 @@
  * the size of a frame.
  */
 #define ILI9486_WRITE_SLICE	(21504 * 3)
+#define ILI9486_WRITE_SLICES	DIV_ROUND_UP(ILI9486_TX_BUF_SIZE, ILI9486_WRITE_SLICE)
+
+/*
+ * Display updates send their pixel data asynchronously: ili9486_fb_dirty()
+ * converts the update into tx_buf, queues it as one SPI message and returns,
+ * so the client can draw its next frame while this one is on the wire (on
+ * this board the transfer takes ~45 ms for a camera preview, and DirtyFB used
+ * to block the drawing thread for all of it). Anything that touches the panel
+ * or tx_buf afterwards -- every command, the next update's conversion,
+ * enable/disable/remove -- first waits for that transfer
+ * (ili9486_wait_write()), because the dc line must stay high and tx_buf
+ * unchanged until the last byte is out. One buffer is therefore enough.
+ * @pending is protected by dbi->cmdlock.
+ */
+struct ili9486 {
+	struct mipi_dbi_dev dbidev;
+	u8 *cmd_buf;		/* DMA-safe byte for MIPI_DCS_WRITE_MEMORY_START */
+	struct spi_message msg;
+	struct spi_transfer xfers[ILI9486_WRITE_SLICES];
+	struct completion done;
+	bool pending;
+};
+
+static struct ili9486 *to_ili9486(struct mipi_dbi *dbi)
+{
+	return container_of(dbi, struct ili9486, dbidev.dbi);
+}
 
 static bool sw_invert;
 module_param(sw_invert, bool, 0444);
@@ -63,6 +91,98 @@ static const uint32_t ili9486_formats[] = {
 	DRM_FORMAT_RGB888,	/* formats[0]: what is sent to the panel */
 	DRM_FORMAT_XRGB8888,
 };
+
+static void ili9486_write_done(void *context)
+{
+	struct ili9486 *ili = context;
+
+	complete(&ili->done);
+}
+
+/* Wait for the asynchronous pixel write, if one is in flight. Call with dbi->cmdlock held. */
+static void ili9486_wait_write(struct ili9486 *ili)
+{
+	lockdep_assert_held(&ili->dbidev.dbi.cmdlock);
+
+	if (!ili->pending)
+		return;
+
+	wait_for_completion(&ili->done);
+	ili->pending = false;
+	if (ili->msg.status)
+		drm_err_once(&ili->dbidev.drm, "Async display write failed %d\n",
+			     ili->msg.status);
+}
+
+static void ili9486_wait_write_locked(struct ili9486 *ili)
+{
+	struct mipi_dbi *dbi = &ili->dbidev.dbi;
+
+	mutex_lock(&dbi->cmdlock);
+	ili9486_wait_write(ili);
+	mutex_unlock(&dbi->cmdlock);
+}
+
+/*
+ * MIPI_DCS_WRITE_MEMORY_START with @len bytes of RGB888 from @buf (tx_buf):
+ * the command byte goes out synchronously, then the pixel data is queued as one
+ * message of ILI9486_WRITE_SLICE transfers and this returns without waiting for
+ * it. Call with dbi->cmdlock held, after ili9486_wait_write().
+ */
+static int ili9486_write_async(struct ili9486 *ili, u8 *buf, size_t len)
+{
+	struct mipi_dbi *dbi = &ili->dbidev.dbi;
+	struct spi_device *spi = dbi->spi;
+	unsigned int n = 0;
+	int ret;
+
+	lockdep_assert_held(&dbi->cmdlock);
+
+	if (WARN_ON_ONCE(ili->pending || len > ILI9486_TX_BUF_SIZE))
+		return -EINVAL;
+
+	if (sw_invert) {
+		size_t i;
+
+		for (i = 0; i < len; i++)
+			buf[i] = ~buf[i];
+	}
+
+	spi_bus_lock(spi->controller);
+	gpiod_set_value_cansleep(dbi->dc, 0);
+	*ili->cmd_buf = MIPI_DCS_WRITE_MEMORY_START;
+	ret = mipi_dbi_spi_transfer(spi, mipi_dbi_spi_cmd_max_speed(spi, 1), 8,
+				    ili->cmd_buf, 1);
+	/* Pixel data follows: dc stays high until ili9486_wait_write() returns */
+	gpiod_set_value_cansleep(dbi->dc, 1);
+	spi_bus_unlock(spi->controller);
+	if (ret || !len)
+		return ret;
+
+	memset(ili->xfers, 0, sizeof(ili->xfers));
+	while (len) {
+		size_t chunk = min_t(size_t, len, ILI9486_WRITE_SLICE);
+
+		ili->xfers[n].tx_buf = buf;
+		ili->xfers[n].len = chunk;
+		ili->xfers[n].bits_per_word = 8;
+		ili->xfers[n].speed_hz = mipi_dbi_spi_cmd_max_speed(spi, chunk);
+		buf += chunk;
+		len -= chunk;
+		n++;
+	}
+	spi_message_init_with_transfers(&ili->msg, ili->xfers, n);
+	ili->msg.complete = ili9486_write_done;
+	ili->msg.context = ili;
+	reinit_completion(&ili->done);
+
+	ret = spi_async(spi, &ili->msg);
+	if (ret)
+		return ret;
+
+	ili->pending = true;
+	return 0;
+}
 
 /*
  * The PiScreen/waveshare rpi-lcd-35 has a SPI to 16-bit parallel bus converter
@@ -75,6 +195,9 @@ static int waveshare_command(struct mipi_dbi *mipi, u8 *cmd, u8 *par,
 	struct spi_device *spi = mipi->spi;
 	u32 speed_hz;
 	int ret;
+
+	/* dbi->cmdlock is held by mipi_dbi_command_buf() */
+	ili9486_wait_write(to_ili9486(mipi));
 
 	spi_bus_lock(spi->controller);
 
@@ -159,6 +282,9 @@ static void waveshare_enable(struct drm_simple_display_pipe *pipe,
 
 	DRM_DEBUG_KMS("\n");
 
+	/* the flush below converts into tx_buf before sending any command */
+	ili9486_wait_write_locked(to_ili9486(dbi));
+
 	ret = mipi_dbi_poweron_conditional_reset(dbidev);
 	if (ret < 0)
 		goto out_exit;
@@ -222,7 +348,8 @@ static void waveshare_enable(struct drm_simple_display_pipe *pipe,
 
 /*
  * Same as the core's mipi_dbi_fb_dirty() for this panel (dc line, 8-bit bus,
- * so the update always goes through tx_buf), on an x-aligned rectangle.
+ * so the update always goes through tx_buf), on an x-aligned rectangle, with
+ * the pixel data sent asynchronously (see struct ili9486).
  */
 static void ili9486_fb_dirty(struct iosys_map *src, struct drm_framebuffer *fb,
 			     struct drm_rect *rect,
@@ -230,11 +357,15 @@ static void ili9486_fb_dirty(struct iosys_map *src, struct drm_framebuffer *fb,
 {
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
 	struct mipi_dbi *dbi = &dbidev->dbi;
+	struct ili9486 *ili = to_ili9486(dbi);
 	unsigned int xs = rect->x1 + dbidev->left_offset;
 	unsigned int xe = rect->x2 - 1 + dbidev->left_offset;
 	unsigned int ys = rect->y1 + dbidev->top_offset;
 	unsigned int ye = rect->y2 - 1 + dbidev->top_offset;
 	int ret;
+
+	/* the previous update may still be sending from tx_buf */
+	ili9486_wait_write_locked(ili);
 
 	ret = mipi_dbi_buf_copy(dbidev->tx_buf, src, fb, rect, dbi->swap_bytes,
 				fmtcnv_state);
@@ -247,9 +378,10 @@ static void ili9486_fb_dirty(struct iosys_map *src, struct drm_framebuffer *fb,
 			 ys & 0xff, (ye >> 8) & 0xff, ye & 0xff);
 
 	/* RGB888 whether the framebuffer was RGB888 or XRGB8888 */
-	ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START,
-				   (u8 *)dbidev->tx_buf,
-				   drm_rect_width(rect) * drm_rect_height(rect) * 3);
+	mutex_lock(&dbi->cmdlock);
+	ret = ili9486_write_async(ili, (u8 *)dbidev->tx_buf,
+				  drm_rect_width(rect) * drm_rect_height(rect) * 3);
+	mutex_unlock(&dbi->cmdlock);
 err_msg:
 	if (ret)
 		drm_err_once(fb->dev, "Failed to update display %d\n", ret);
@@ -293,10 +425,19 @@ static void ili9486_pipe_update(struct drm_simple_display_pipe *pipe,
 	drm_dev_exit(idx);
 }
 
+static void ili9486_pipe_disable(struct drm_simple_display_pipe *pipe)
+{
+	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(pipe->crtc.dev);
+
+	/* the core's blank fills tx_buf before sending any command */
+	ili9486_wait_write_locked(to_ili9486(&dbidev->dbi));
+	mipi_dbi_pipe_disable(pipe);
+}
+
 static const struct drm_simple_display_pipe_funcs waveshare_pipe_funcs = {
 	.mode_valid = mipi_dbi_pipe_mode_valid,
 	.enable = waveshare_enable,
-	.disable = mipi_dbi_pipe_disable,
+	.disable = ili9486_pipe_disable,
 	.update = ili9486_pipe_update,
 	.begin_fb_access = mipi_dbi_pipe_begin_fb_access,
 	.end_fb_access = mipi_dbi_pipe_end_fb_access,
@@ -400,17 +541,24 @@ static int ili9486_probe(struct spi_device *spi)
 	struct mipi_dbi_dev *dbidev;
 	struct drm_device *drm;
 	struct mipi_dbi *dbi;
+	struct ili9486 *ili;
 	struct gpio_desc *dc;
 	u32 rotation = 0;
 	int ret;
 
-	dbidev = devm_drm_dev_alloc(dev, &ili9486_driver,
-				    struct mipi_dbi_dev, drm);
-	if (IS_ERR(dbidev))
-		return PTR_ERR(dbidev);
+	ili = devm_drm_dev_alloc(dev, &ili9486_driver, struct ili9486,
+				 dbidev.drm);
+	if (IS_ERR(ili))
+		return PTR_ERR(ili);
 
+	dbidev = &ili->dbidev;
 	dbi = &dbidev->dbi;
 	drm = &dbidev->drm;
+
+	ili->cmd_buf = devm_kmalloc(dev, 1, GFP_KERNEL);
+	if (!ili->cmd_buf)
+		return -ENOMEM;
+	init_completion(&ili->done);
 
 	/* === DEBUG HARDCODE BEGIN: bypass DT, force PA18/PA15 === */
 	dbi->reset = ili9486_dbg_request_pioA(dev, 18, "lcd-reset",
@@ -484,11 +632,16 @@ static void ili9486_remove(struct spi_device *spi)
 
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
+	/* the disable above waits too; this covers a pipe that was already off */
+	ili9486_wait_write_locked(to_ili9486(&drm_to_mipi_dbi_dev(drm)->dbi));
 }
 
 static void ili9486_shutdown(struct spi_device *spi)
 {
-	drm_atomic_helper_shutdown(spi_get_drvdata(spi));
+	struct drm_device *drm = spi_get_drvdata(spi);
+
+	drm_atomic_helper_shutdown(drm);
+	ili9486_wait_write_locked(to_ili9486(&drm_to_mipi_dbi_dev(drm)->dbi));
 }
 
 static struct spi_driver ili9486_spi_driver = {
